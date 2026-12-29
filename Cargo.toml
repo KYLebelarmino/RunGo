@@ -1,0 +1,13 @@
+[workspace]
+members = ["core", "vulkan"]
+resolver = "2"
+[profile.release]
+opt-level = 3
+lto = false
+
+
+[profile.dev]
+opt-level = 3
+# The APK is a dev build: without these, wgpu runs with validation on every frame.
+debug-assertions = false
+overflow-checks = false
