@@ -4,7 +4,7 @@
 I-upload ang lahat ng laman nito (kasama ang `.github/`) sa isang GitHub repo. Actions tab -> apk -> Run workflow -> i-download ang `RunGo-apk`.
 Arm64, Android 9+, may Vulkan.
 
-Controls: kaliwang kalahati = galaw; kanan = tingin; kanang gilid: taas = fly on/off, gitna = up/jump, baba = down; kaliwang taas na sulok = pumunta sa dagat (G sa PC).
+Controls: joystick (kaliwa), drag sa kanan = tingin, FLY / RUN / JUMP / DOWN na button, SETTINGS sa kanang taas.
 
 ## PC
 `cargo run --release -p rungo_vulkan -- data/living-sky-map.html`

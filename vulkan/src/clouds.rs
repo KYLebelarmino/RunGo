@@ -46,8 +46,12 @@ float tLimit=1e9; float stepK=1.; int lightN=6;\n";
     (lut, format!("{HEAD}{res}{sphere}\n{body}{main}"))
 }
 
+/// What the sky is lit and filled with. Changed from the settings panel.
+#[derive(Clone, Copy)]
+pub struct Sky { pub sun: [f64; 3], pub sun_e: f64, pub tint: [f64; 3], pub cover: f64, pub wind: f64 }
+
 /// Sunlight colour after the atmosphere (port of `transmit`).
-fn transmit(sy: f64, alt: f64) -> [f64; 3] {
+pub fn transmit(sy: f64, alt: f64) -> [f64; 3] {
     let big = 6360000.0;
     let r: f64 = big + alt;
     let b = r * sy;
@@ -68,7 +72,7 @@ fn transmit(sy: f64, alt: f64) -> [f64; 3] {
 
 pub struct Clouds {
     pub pano: wgpu::TextureView, back: wgpu::TextureView, pano_tex: wgpu::Texture, back_tex: wgpu::Texture,
-    slice: std::cell::Cell<Option<u32>>, lut_alt: std::cell::Cell<f32>, pub sampler: wgpu::Sampler,
+    slice: std::cell::Cell<Option<u32>>, lut_key: std::cell::Cell<[f32; 4]>, pub sampler: wgpu::Sampler,
     lut: wgpu::TextureView, lut_pipe: wgpu::RenderPipeline, lut_bind: wgpu::BindGroup,
     pipe: wgpu::RenderPipeline, bind: wgpu::BindGroup, ub: wgpu::Buffer,
 }
@@ -137,23 +141,23 @@ impl Clouds {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tex) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&lut) }] });
-        Clouds { slice: std::cell::Cell::new(None), lut_alt: std::cell::Cell::new(f32::NAN), pano_tex, back_tex, back, pano, sampler, lut, lut_pipe, lut_bind, pipe, bind, ub }
+        Clouds { slice: std::cell::Cell::new(None), lut_key: std::cell::Cell::new([f32::NAN; 4]), pano_tex, back_tex, back, pano, sampler, lut, lut_pipe, lut_bind, pipe, bind, ub }
     }
 
-    pub fn bake(&self, q: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, cam: [f64; 3], time: f64) {
-        let (el, az) = (35f64.to_radians(), 28f64.to_radians());
-        let sun = [el.cos() * az.sin(), el.sin(), el.cos() * az.cos()];
-        let col = transmit(sun[1], 2800.0).map(|t| (t * 20.0) as f32);
-        let (wd, speed) = (250f64.to_radians(), 1.5 * 14.0);
-        let u: [f32; 16] = [sun[0] as f32, sun[1] as f32, sun[2] as f32, 20.0, col[0], col[1], col[2], time as f32,
-            (-wd.sin() * speed) as f32, 0.0, (-wd.cos() * speed) as f32, 0.45,
+    pub fn bake(&self, q: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, cam: [f64; 3], time: f64, sky: &Sky) {
+        let sun = sky.sun;
+        let t = transmit(sun[1], 2800.0);
+        let col: [f32; 3] = std::array::from_fn(|c| (t[c] * sky.sun_e * sky.tint[c]) as f32);
+        let (wd, speed) = (250f64.to_radians(), sky.wind * 14.0);
+        let u: [f32; 16] = [sun[0] as f32, sun[1] as f32, sun[2] as f32, sky.sun_e as f32, col[0], col[1], col[2], time as f32,
+            (-wd.sin() * speed) as f32, 0.0, (-wd.cos() * speed) as f32, sky.cover as f32,
             cam[0] as f32, cam[1].max(2.0) as f32, cam[2] as f32, 48.0];
         // 1/16 of the panorama per frame; uniforms stay frozen for a whole cycle so there are no seams.
         let (first, i) = (self.slice.get().is_none(), self.slice.get().unwrap_or(0));
         if i == 0 {
             q.write_buffer(&self.ub, 0, bytemuck::cast_slice(&u));
-            let alt = u[13].max(300.0); // the sun is fixed here
-            if self.lut_alt.replace(alt) != alt { self.pass(enc, &self.lut, &self.lut_pipe, &self.lut_bind, None); }
+            let key = [u[13].max(300.0), u[0], u[1], u[3]];
+            if self.lut_key.replace(key) != key { self.pass(enc, &self.lut, &self.lut_pipe, &self.lut_bind, None); }
         }
         let w = PW / SLICES;
         for s in if first { 0..SLICES } else { i..i + 1 } {
@@ -164,6 +168,9 @@ impl Clouds {
         }
         self.slice.set(Some(if first { 0 } else { (i + 1) % SLICES }));
     }
+
+    /// Rebake the whole panorama on the next frame (after a settings change).
+    pub fn reset(&self) { self.slice.set(None); }
 
     fn pass(&self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipe: &wgpu::RenderPipeline,
         bind: &wgpu::BindGroup, column: Option<(u32, u32)>) {

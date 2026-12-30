@@ -1,8 +1,9 @@
 //! RunGo stage 1: terrain on Vulkan (wgpu). Keys: WASD, Space, Q/E, Shift, F = fly, arrows = look.
 mod clouds;
 mod occlusion;
+mod overlay;
 use base64::Engine;
-use rungo_core::{sim::{go_sea, split_water, vertex_normals}, *};
+use rungo_core::{sim::{self, go_sea, split_water, vertex_normals}, ui, *};
 use std::{collections::{HashMap, HashSet}, io::Read, sync::Arc, time::Instant};
 use wgpu::util::DeviceExt;
 use winit::{application::ApplicationHandler, event::{ElementState, TouchPhase, WindowEvent}, event_loop::{ActiveEventLoop, EventLoop},
@@ -40,16 +41,15 @@ fn load(html: &str) -> Map {
 
 struct Gpu {
     window: Arc<Window>, surface: wgpu::Surface<'static>, device: wgpu::Device, queue: wgpu::Queue,
-    cfg: wgpu::SurfaceConfiguration, depth: wgpu::TextureView, pipe: wgpu::RenderPipeline, sky: wgpu::RenderPipeline, sky_bind: wgpu::BindGroup, mirror: wgpu::RenderPipeline, mirror_bind: wgpu::BindGroup, cl: clouds::Clouds, occ: occlusion::Occlusion, scene: wgpu::TextureView, blit: wgpu::RenderPipeline, blit_bind: wgpu::BindGroup, hud: wgpu::RenderPipeline, hud_bind: wgpu::BindGroup, refl: wgpu::TextureView,
+    cfg: wgpu::SurfaceConfiguration, depth: wgpu::TextureView, pipe: wgpu::RenderPipeline, sky: wgpu::RenderPipeline, sky_bind: wgpu::BindGroup, mirror: wgpu::RenderPipeline, mirror_bind: wgpu::BindGroup, cl: clouds::Clouds, overlay: overlay::Overlay, occ: occlusion::Occlusion, scene: wgpu::TextureView, blit: wgpu::RenderPipeline, blit_bind: wgpu::BindGroup, max_pixels: f64, refl: wgpu::TextureView,
     vb: wgpu::Buffer, nb: wgpu::Buffer, ib: wgpu::Buffer, ub: wgpu::Buffer, bind: wgpu::BindGroup,
 }
 
-/// The 3D scene is drawn at no more than this many pixels, then upscaled (the web version does the same).
-/// Raise it for a sharper picture, lower it for more speed.
-const MAX_PIXELS: f64 = 1.4e6;
+/// Pixel limits of the 3D scene for the FAST, BALANCED and SHARP settings; it is upscaled to the screen.
+const QUALITY: [f64; 3] = [1.0e6, 1.4e6, 1.0e9];
 
-fn render_cfg(c: &wgpu::SurfaceConfiguration) -> wgpu::SurfaceConfiguration {
-    let k = (MAX_PIXELS / (c.width as f64 * c.height as f64)).sqrt().min(1.0);
+fn render_cfg(c: &wgpu::SurfaceConfiguration, max_pixels: f64) -> wgpu::SurfaceConfiguration {
+    let k = (max_pixels / (c.width as f64 * c.height as f64)).sqrt().min(1.0);
     let mut r = c.clone();
     r.width = ((c.width as f64 * k).round() as u32).max(1);
     r.height = ((c.height as f64 * k).round() as u32).max(1);
@@ -68,6 +68,44 @@ fn scene_target(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, blit: &wgpu::R
         entries: &[wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) }] });
     (view, bind)
+}
+
+/// (Re)create everything whose size follows the render resolution.
+fn retarget(g: &mut Gpu) {
+    let rc = render_cfg(&g.cfg, g.max_pixels);
+    g.depth = depth_view(&g.device, &rc);
+    (g.refl, g.bind) = reflection(&g.device, &rc, &g.pipe, &g.ub, &g.cl);
+    (g.scene, g.blit_bind) = scene_target(&g.device, &rc, &g.blit, &g.cl);
+}
+
+/// What a finger is doing.
+#[derive(Clone, Copy)]
+enum Finger { Stick([f32; 2], [f32; 2]), Look([f32; 2]), Hold(ui::Action), Done }
+
+/// Sun, sky and terrain light for the TIME and CLOUDS settings.
+fn scene_light(sel: &[usize; 8]) -> (clouds::Sky, [f32; 8]) {
+    let rad = std::f64::consts::PI / 180.0;
+    let clouds_now = sim::PRESETS[sel[ui::CLOUDS]].1;
+    let dir = |el: f64, az: f64| [(el * rad).cos() * (az * rad).sin(), (el * rad).sin(), (el * rad).cos() * (az * rad).cos()];
+    // DAY is the look the app always had
+    let (mut sun, mut sun_e, mut tint, mut exposure) = (dir(35.0, 28.0), 20.0, [1.0; 3], 0.35);
+    let mut terrain = [0.42, 0.7, 0.58];
+    let (mut lit, mut ambient) = ([1.0f64; 3], 0.35);
+    if sel[ui::TIME] > 0 {
+        let (_, el, az) = sim::TIMES[sel[ui::TIME] - 1];
+        let l = sim::light((el, az), (26.0, az + 10.0), 0.42);
+        (sun, sun_e, tint, exposure, terrain) = (l.dir, l.sun_e, l.tint, 0.5 * l.exposure, l.dir);
+        if l.moonlit {
+            (lit, ambient) = ([0.10, 0.14, 0.24], 0.06);
+        } else {
+            let (now, day) = (clouds::transmit(l.dir[1], 300.0), clouds::transmit((35.0 * rad).sin(), 300.0));
+            lit = std::array::from_fn(|c| (now[c] / day[c]).clamp(0.0, 1.2));
+            ambient = 0.12 + 0.23 * (el / 35.0).clamp(0.0, 1.0);
+        }
+    }
+    let sky = clouds::Sky { sun, sun_e, tint, cover: clouds_now.cover, wind: clouds_now.wind };
+    let u = [terrain[0], terrain[1], terrain[2], exposure, lit[0], lit[1], lit[2], ambient].map(|v| v as f32);
+    (sky, u)
 }
 
 /// Offscreen target for the mirrored terrain, plus the bind group that reads it.
@@ -109,7 +147,7 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
     let vb = buf(bytemuck::cast_slice(&packed), wgpu::BufferUsages::VERTEX);
     let nb = buf(bytemuck::cast_slice(&map.normals), wgpu::BufferUsages::VERTEX);
     let ib = buf(bytemuck::cast_slice(&map.idx), wgpu::BufferUsages::INDEX);
-    let ub = buf(&[0u8; 160], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+    let ub = buf(&[0u8; 192], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
     let shader = device.create_shader_module(wgpu::include_wgsl!("terrain.wgsl"));
     let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None, layout: None,
@@ -159,16 +197,6 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) }] });
     let mirror_bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &mirror.get_bind_group_layout(0),
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }] });
-    let hud = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: None, layout: None,
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), compilation_options: Default::default(), buffers: &[] },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("hud_fs"), compilation_options: Default::default(),
-            targets: &[Some(cfg.format.into())] }),
-        multiview: None, cache: None,
-    });
     let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None, layout: None,
         vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), compilation_options: Default::default(), buffers: &[] },
@@ -179,28 +207,56 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
             targets: &[Some(cfg.format.into())] }),
         multiview: None, cache: None,
     });
-    let hud_bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &hud.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }] });
-    let rc = render_cfg(&cfg);
+    let max_pixels = QUALITY[ui::DEFAULTS[ui::QUALITY]];
+    let rc = render_cfg(&cfg, max_pixels);
     let depth = depth_view(&device, &rc);
     let (refl, bind) = reflection(&device, &rc, &pipe, &ub, &cl);
     let (scene, blit_bind) = scene_target(&device, &rc, &blit, &cl);
     let bounds: Vec<f32> = map.tiles.chunks(TILE).flat_map(|t| t[3..9].iter().map(|&v| v as f32)).collect();
     let occ = occlusion::Occlusion::new(&device, cfg.format, &ub, &bounds);
-    Gpu { occ, scene, blit, blit_bind, hud, hud_bind, cl, mirror_bind, mirror, refl, sky, sky_bind, window, surface, device, queue, cfg, depth, pipe, vb, nb, ib, ub, bind }
+    let overlay = overlay::Overlay::new(&device, cfg.format);
+    Gpu { overlay, max_pixels, occ, scene, blit, blit_bind, cl, mirror_bind, mirror, refl, sky, sky_bind, window, surface, device, queue, cfg, depth, pipe, vb, nb, ib, ub, bind }
 }
 
 struct App { map: Map, p: Player, gpu: Option<Gpu>, keys: HashSet<KeyCode>, last: Instant, fps: (u32, f64), shown: f32,
-    /// finger id -> (start, current) position
-    touch: HashMap<u64, ((f64, f64), (f64, f64))> }
+    touch: HashMap<u64, Finger>, sel: [usize; 8], open: bool, running: bool, ui: ui::Frame }
 
 impl App {
+    /// A button or a settings option was tapped.
+    fn tap(&mut self, a: ui::Action) {
+        match a {
+            ui::Action::Run => self.running = !self.running,
+            ui::Action::Fly => { let on = !self.p.flying; self.p.set_fly(&self.map.w, on); }
+            ui::Action::Menu => { self.open = !self.open; self.touch.clear(); }
+            ui::Action::Set(ui::GO, k) => {
+                match k {
+                    0 => { go_sea(&mut self.p, &self.map.w, &self.map.ground, 60.0); }
+                    1 => { go_sea(&mut self.p, &self.map.w, &self.map.ground, 1200.0); }
+                    _ => self.p = spawn(),
+                }
+                self.p.fly_mul = (self.sel[ui::FLY_SPEED] + 1) as f64;
+                self.open = false;
+            }
+            ui::Action::Set(row, k) => {
+                self.sel[row] = k;
+                self.p.fly_mul = (self.sel[ui::FLY_SPEED] + 1) as f64;
+                if let Some(g) = &mut self.gpu {
+                    if row == ui::TIME || row == ui::CLOUDS { g.cl.reset(); }
+                    if row == ui::QUALITY { g.max_pixels = QUALITY[k]; retarget(g); }
+                }
+            }
+            ui::Action::Jump => self.p.jump(),
+            ui::Action::Down | ui::Action::Panel => {}
+        }
+    }
+
     fn draw(&mut self) {
         let Some(g) = &mut self.gpu else { return };
         let dt = self.last.elapsed().as_secs_f64().min(0.1);
         self.fps = (self.fps.0 + 1, self.fps.1 + self.last.elapsed().as_secs_f64());
         if self.fps.1 >= 0.5 {
             self.shown = (self.fps.0 as f64 / self.fps.1) as f32;
+            #[cfg(not(target_os = "android"))]
             g.window.set_title(&format!("RunGo Vulkan | {:.0} FPS", self.shown));
             self.fps = (0, 0.0);
         }
@@ -210,21 +266,27 @@ impl App {
         self.p.yaw += (k(ArrowRight) - k(ArrowLeft)) * 1.8 * dt;
         self.p.pitch = (self.p.pitch + (k(ArrowUp) - k(ArrowDown)) * 1.2 * dt).clamp(-1.5, 1.45);
         let mut inp = Input { move_x: k(KeyD) - k(KeyA), move_y: k(KeyW) - k(KeyS), up: (k(KeyE) + k(Space)).min(1.0) - k(KeyQ),
-            jump: k(Space) > 0.0, running: k(ShiftLeft) > 0.0 };
-        // left half = joystick; right edge: middle = up, bottom = down; elsewhere on the right = look
-        let (w, h) = (g.cfg.width as f64, g.cfg.height as f64);
-        for (start, now) in self.touch.values() {
-            if start.0 < w * 0.5 {
-                inp.move_x = ((now.0 - start.0) / (h * 0.12)).clamp(-1.0, 1.0);
-                inp.move_y = ((start.1 - now.1) / (h * 0.12)).clamp(-1.0, 1.0);
-            } else if start.0 > w * 0.85 && start.1 > h * 0.33 {
-                if start.1 < h * 0.66 { inp.up = 1.0; inp.jump = true; } else { inp.up = -1.0; }
+            jump: k(Space) > 0.0, running: k(ShiftLeft) > 0.0 || self.running };
+        let mut stick = None;
+        for f in self.touch.values() {
+            match *f {
+                Finger::Stick(start, now) => {
+                    let reach = g.cfg.height as f32 * 0.12;
+                    inp.move_x = ((now[0] - start[0]) / reach).clamp(-1.0, 1.0) as f64;
+                    inp.move_y = ((start[1] - now[1]) / reach).clamp(-1.0, 1.0) as f64;
+                    stick = Some((start, now));
+                }
+                Finger::Hold(ui::Action::Jump) => { inp.up = 1.0; inp.jump = true; }
+                Finger::Hold(ui::Action::Down) => inp.up = -1.0,
+                _ => {}
             }
         }
+        let (sky, light) = scene_light(&self.sel);
         self.map.w.wave_t += dt;
+        self.map.w.rough = sim::PRESETS[self.sel[ui::CLOUDS]].1.rough();
         self.p.walk(&self.map.w, inp, dt);
         let vp = view_proj(&self.p, g.cfg.width as f64 / g.cfg.height as f64);
-        let mut u = [0.0f32; 40];
+        let mut u = [0.0f32; 48];
         u[..16].copy_from_slice(&vp);
         for c in 0..3 { u[16 + c] = self.map.mn[c] as f32; u[20 + c] = (self.map.mx[c] - self.map.mn[c]) as f32; }
         let (sy, cy) = self.p.yaw.sin_cos();
@@ -234,8 +296,8 @@ impl App {
             cy * kx, 0.0, -sy * kx, 0.0,
             -sy * sp / 1.5, cp / 1.5, -cy * sp / 1.5, 0.0,
             sy * cp, sp, cy * cp, 0.0];
-        for (d, s) in u[24..].iter_mut().zip(cam) { *d = s as f32; }
-        u[39] = self.shown;
+        for (d, s) in u[24..40].iter_mut().zip(cam) { *d = s as f32; }
+        u[40..].copy_from_slice(&light);
         g.queue.write_buffer(&g.ub, 0, bytemuck::cast_slice(&u));
         // nearest tiles first, so hidden pixels are rejected before shading
         let mut order: Vec<(f64, usize, &[f64])> = self.map.tiles.chunks(TILE).enumerate().map(|(id, t)| {
@@ -248,7 +310,7 @@ impl App {
         let Ok(frame) = g.surface.get_current_texture() else { g.surface.configure(&g.device, &g.cfg); return };
         let view = frame.texture.create_view(&Default::default());
         let mut enc = g.device.create_command_encoder(&Default::default());
-        g.cl.bake(&g.queue, &mut enc, [self.p.px, self.p.h, self.p.pz], self.map.w.wave_t);
+        g.cl.bake(&g.queue, &mut enc, [self.p.px, self.p.h, self.p.pz], self.map.w.wave_t, &sky);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &g.refl, resolve_target: None,
@@ -263,7 +325,7 @@ impl App {
             pass.set_vertex_buffer(1, g.nb.slice(..));
             pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
             // no land reflection from high up (same cut-off as the web version); the pass still clears
-            if self.p.h < 700.0 {
+            if self.p.h < 700.0 && self.sel[ui::REFLECTION] == 0 {
                 for &(_, _, t) in &order {
                     let (first, count, water) = tile_draw(t, &self.p);
                     if water || !visible(t, &vp, true) { continue; }
@@ -305,8 +367,11 @@ impl App {
             pass.draw(0..3, 0..1);
         }
         g.occ.resolve(&mut enc, queried);
+        self.ui = ui::layout(g.cfg.width as f32, g.cfg.height as f32, &ui::View { open: self.open, sel: self.sel, fps: self.shown,
+            running: self.running, flying: self.p.flying, swimming: self.p.swimming, stick });
+        g.overlay.upload(&g.queue, (g.cfg.width, g.cfg.height), &self.ui.quads);
         {
-            // upscale to the screen, then the FPS meter at full resolution
+            // upscale to the screen, then the controls at full resolution
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
@@ -315,9 +380,7 @@ impl App {
             pass.set_pipeline(&g.blit);
             pass.set_bind_group(0, &g.blit_bind, &[]);
             pass.draw(0..3, 0..1);
-            pass.set_pipeline(&g.hud);
-            pass.set_bind_group(0, &g.hud_bind, &[]);
-            pass.draw(0..3, 0..1);
+            g.overlay.draw(&mut pass);
         }
         g.queue.submit([enc.finish()]);
         g.occ.map();
@@ -345,10 +408,7 @@ impl ApplicationHandler for App {
                     g.cfg.width = s.width;
                     g.cfg.height = s.height;
                     g.surface.configure(&g.device, &g.cfg);
-                    let rc = render_cfg(&g.cfg);
-                    g.depth = depth_view(&g.device, &rc);
-                    (g.refl, g.bind) = reflection(&g.device, &rc, &g.pipe, &g.ub, &g.cl);
-                    (g.scene, g.blit_bind) = scene_target(&g.device, &rc, &g.blit, &g.cl);
+                    retarget(g);
                 }
             },
             WindowEvent::KeyboardInput { event, .. } => if let PhysicalKey::Code(c) = event.physical_key {
@@ -361,29 +421,32 @@ impl ApplicationHandler for App {
                 }
             },
             WindowEvent::Touch(t) => {
-                let at = (t.location.x, t.location.y);
+                let at = [t.location.x as f32, t.location.y as f32];
+                let (w, h) = self.gpu.as_ref().map_or((1.0, 1.0), |g| (g.cfg.width as f32, g.cfg.height as f32));
                 match t.phase {
                     TouchPhase::Started => {
-                        if let Some(g) = &self.gpu {
-                            // top-left corner: go to the sea
-                            if at.0 < g.cfg.width as f64 * 0.15 && at.1 < g.cfg.height as f64 * 0.33 {
-                                go_sea(&mut self.p, &self.map.w, &self.map.ground, 200.0);
-                                return;
+                        let finger = match self.ui.hit(at[0], at[1]) {
+                            Some(a) => {
+                                self.tap(a);
+                                if matches!(a, ui::Action::Jump | ui::Action::Down) { Finger::Hold(a) } else { Finger::Done }
                             }
-                            if at.0 > g.cfg.width as f64 * 0.85 && at.1 < g.cfg.height as f64 * 0.33 {
-                                let on = !self.p.flying;
-                                self.p.set_fly(&self.map.w, on);
-                            }
-                        }
-                        self.touch.insert(t.id, (at, at));
+                            None if self.open => { self.open = false; Finger::Done }
+                            None if at[0] < w * 0.45 => Finger::Stick(at, at),
+                            None => Finger::Look(at),
+                        };
+                        self.touch.insert(t.id, finger);
                     }
-                    TouchPhase::Moved => if let (Some(f), Some(g)) = (self.touch.get_mut(&t.id), &self.gpu) {
-                        let (w, k) = (g.cfg.width as f64, 1.3 / g.cfg.height as f64);
-                        if f.0 .0 >= w * 0.5 && f.0 .0 <= w * 0.85 {
-                            self.p.yaw += (at.0 - f.1 .0) * k;
-                            self.p.pitch = (self.p.pitch - (at.1 - f.1 .1) * k).clamp(-1.5, 1.45);
+                    TouchPhase::Moved => if let Some(f) = self.touch.get_mut(&t.id) {
+                        match f {
+                            Finger::Stick(_, now) => *now = at,
+                            Finger::Look(last) => {
+                                let k = [0.8, 1.3, 2.0][self.sel[ui::LOOK]] / h as f64;
+                                self.p.yaw += (at[0] - last[0]) as f64 * k;
+                                self.p.pitch = (self.p.pitch - (at[1] - last[1]) as f64 * k).clamp(-1.5, 1.45);
+                                *last = at;
+                            }
+                            _ => {}
                         }
-                        f.1 = at;
                     },
                     _ => { self.touch.remove(&t.id); }
                 }
@@ -396,7 +459,7 @@ impl ApplicationHandler for App {
 
 fn run(event_loop: EventLoop<()>, html: &str) {
     let mut app = App { map: load(html), p: spawn(), gpu: None, keys: HashSet::new(), last: Instant::now(),
-        fps: (0, 0.0), shown: 0.0, touch: HashMap::new() };
+        fps: (0, 0.0), shown: 0.0, touch: HashMap::new(), sel: ui::DEFAULTS, open: false, running: false, ui: Default::default() };
     event_loop.run_app(&mut app).unwrap();
 }
 

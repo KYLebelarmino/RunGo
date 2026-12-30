@@ -370,3 +370,4 @@ pub fn spawn() -> Player {
 mod web;
 
 pub mod sim;
+pub mod ui;

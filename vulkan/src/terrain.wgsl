@@ -1,14 +1,13 @@
-struct U { vp: mat4x4<f32>, mn: vec4<f32>, ext: vec4<f32>, eye: vec4<f32>, r: vec4<f32>, up: vec4<f32>, f: vec4<f32> }
+struct U { vp: mat4x4<f32>, mn: vec4<f32>, ext: vec4<f32>, eye: vec4<f32>, r: vec4<f32>, up: vec4<f32>, f: vec4<f32>, sun: vec4<f32>, lit: vec4<f32> }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var refl: texture_2d<f32>;
 const SEA = 3.285;
-const SUN = vec3<f32>(0.42, 0.7, 0.58);
 
 @group(0) @binding(2) var pano: texture_2d<f32>;
 @group(0) @binding(3) var samp: sampler;
 fn sky(d: vec3<f32>) -> vec3<f32> {
     let uv = vec2(fract(atan2(d.x, d.z) / 6.2831853), sqrt(asin(clamp(d.y, 0.0, 1.0)) / 1.5707963));
-    let c = textureSampleLevel(pano, samp, vec2(uv.x, clamp(uv.y, 0.002, 0.998)), 0.0).rgb * 0.35;
+    let c = textureSampleLevel(pano, samp, vec2(uv.x, clamp(uv.y, 0.002, 0.998)), 0.0).rgb * u.sun.w;
     return c / (1.0 + c);
 }
 
@@ -48,7 +47,7 @@ fn land(v: V, eye: vec3<f32>) -> vec3<f32> {
         let s = normalize(v.n);
         n = select(s, -s, dot(s, n) < 0.0);
     }
-    return vec3(0.5) * (0.35 + 0.8 * max(dot(n, normalize(SUN)), 0.0));
+    return vec3(0.5) * (vec3(u.lit.w) + u.lit.rgb * (0.8 * max(dot(n, u.sun.xyz), 0.0)));
 }
 @fragment fn mirror_fs(v: V) -> @location(0) vec4<f32> {
     let c = land(v, vec3(u.eye.x, 2.0 * SEA - u.eye.y, u.eye.z));
@@ -63,12 +62,12 @@ fn land(v: V, eye: vec3<f32>) -> vec3<f32> {
         let wn = wave_normal(v.world.xz, length(view));
         var r = reflect(d, wn); r.y = abs(r.y);
         let fres = 0.02 + 0.98 * pow(1.0 - max(dot(-d, wn), 0.0), 5.0);
-        let glint = pow(max(dot(r, normalize(SUN)), 0.0), 400.0) * 2.0;
+        let glint = u.lit.rgb * (pow(max(dot(r, u.sun.xyz), 0.0), 400.0) * 2.0);
         let size = vec2<i32>(textureDimensions(refl));
         // ripple offset as a share of the screen height, so it looks the same at any render size
         let at = vec2<i32>(v.clip.xy + wn.xz * (f32(size.y) * 0.055));
         let t = textureLoad(refl, clamp(at, vec2(0), size - 1), 0);
-        return vec4(mix(vec3(0.02, 0.09, 0.12), mix(sky(r), t.rgb, t.a), fres) + vec3(glint), 1.0);
+        return vec4(mix(vec3(0.02, 0.09, 0.12) * (u.lit.rgb * 0.8 + vec3(u.lit.w * 0.6)), mix(sky(r), t.rgb, t.a), fres) + glint, 1.0);
     }
     return vec4(gray, 1.0);
 }
@@ -78,23 +77,4 @@ fn land(v: V, eye: vec3<f32>) -> vec3<f32> {
     let half = 0.5 / vec2<f32>(textureDimensions(scene));
     let uv = clamp(vec2(v.ndc.x * 0.5 + 0.5, 0.5 - v.ndc.y * 0.5), half, vec2(1.0) - half);
     return textureSampleLevel(scene, samp, uv, 0.0);
-}
-
-// FPS meter: three 7-segment digits, top-left (f.w = frames per second)
-fn box_in(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> bool { return all(p >= a) && all(p < b); }
-@fragment fn hud_fs(v: S) -> @location(0) vec4<f32> {
-    let px = v.clip.xy - vec2(24.0, 24.0);
-    var seg = array<u32, 10>(63u, 6u, 91u, 79u, 102u, 109u, 125u, 7u, 127u, 111u);
-    var n = u32(min(u.f.w, 999.0));
-    for (var i = 2; i >= 0; i--) {
-        let p = (px - vec2(f32(i) * 30.0, 0.0)) / 4.0;
-        let s = seg[n % 10u];
-        let on = ((s & 1u) != 0u && box_in(p, vec2(0.0, 0.0), vec2(5.0, 1.0))) || ((s & 2u) != 0u && box_in(p, vec2(4.0, 0.0), vec2(5.0, 5.0)))
-            || ((s & 4u) != 0u && box_in(p, vec2(4.0, 4.0), vec2(5.0, 9.0))) || ((s & 8u) != 0u && box_in(p, vec2(0.0, 8.0), vec2(5.0, 9.0)))
-            || ((s & 16u) != 0u && box_in(p, vec2(0.0, 4.0), vec2(1.0, 9.0))) || ((s & 32u) != 0u && box_in(p, vec2(0.0, 0.0), vec2(1.0, 5.0)))
-            || ((s & 64u) != 0u && box_in(p, vec2(0.0, 4.0), vec2(5.0, 5.0)));
-        if on { return vec4(1.0); }
-        n /= 10u;
-    }
-    discard;
 }
