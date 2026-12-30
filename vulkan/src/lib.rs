@@ -78,7 +78,7 @@ fn retarget(g: &mut Gpu) {
 enum Finger { Stick([f32; 2], [f32; 2]), Look([f32; 2]), Hold(ui::Action), Done }
 
 /// Sun, sky and terrain light for the TIME and CLOUDS settings.
-fn scene_light(sel: &[usize; 8], time: f64) -> (clouds::Sky, [f32; 12]) {
+fn scene_light(sel: &[usize; ui::N], weather: &sim::Weather, time: f64) -> (clouds::Sky, [f32; 12]) {
     let rad = std::f64::consts::PI / 180.0;
     let dir = |el: f64, az: f64| [(el * rad).cos() * (az * rad).sin(), (el * rad).sin(), (el * rad).cos() * (az * rad).cos()];
     // DAY is the look the app always had
