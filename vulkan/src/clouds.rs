@@ -41,7 +41,7 @@ float tLimit=1e9; float stepK=1.; int lightN=6;\n";
   vec3 rd=vec3(cos(el)*sin(az),sin(el),cos(el)*cos(az));
   float jit=fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584)))), dist;
   vec4 c=clouds(vec3(p3.x,RE+p3.y,p3.z),rd,jit,dist);
-  o=vec4(skyAt(rd)*c.a+c.rgb,1.);
+  o=vec4(skyAt(rd)*c.a+c.rgb,c.a);
 }}\n");
     (lut, format!("{HEAD}{res}{sphere}\n{body}{main}"))
 }

@@ -3,7 +3,7 @@
 
 pub const ROWS: [(&str, &[&str]); 8] = [
     ("TIME", &["DAY", "SUNRISE", "NOON", "GOLDEN", "SUNSET", "NIGHT"]),
-    ("CLOUDS", &["CLEAR", "FAIR", "CLOUDY", "OVERCAST"]),
+    ("WEATHER", &["CLEAR", "FAIR", "CLOUDY", "OVERCAST", "RAIN", "STORM", "FOG"]),
     ("QUALITY", &["FAST", "BALANCED", "SHARP"]),
     ("REFLECTION", &["ON", "OFF"]),
     ("FLY SPEED", &["X1", "X2", "X3", "X4"]),
@@ -12,7 +12,7 @@ pub const ROWS: [(&str, &[&str]); 8] = [
     ("GO TO", &["SHORE", "SEA", "START"]),
 ];
 pub const TIME: usize = 0;
-pub const CLOUDS: usize = 1;
+pub const WEATHER: usize = 1;
 pub const QUALITY: usize = 2;
 pub const REFLECTION: usize = 3;
 pub const FLY_SPEED: usize = 4;
@@ -81,8 +81,8 @@ pub fn layout(w: f32, h: f32, v: &View) -> Frame {
     f.button([w - margin - 30.0 * u, 3.0 * u, 30.0 * u, 10.0 * u], if v.open { "CLOSE" } else { "SETTINGS" }, v.open, s, Action::Menu);
     if v.open {
         let (row_h, gap, label_w, opt_w) = (9.0 * u, 1.2 * u, 36.0 * u, 18.5 * u);
-        let pw = (label_w + 6.0 * (opt_w + gap) + 4.0 * u).min(w - 2.0 * u);
-        let opt_w = (pw - label_w - 4.0 * u) / 6.0 - gap;
+        let pw = (label_w + 7.0 * (opt_w + gap) + 4.0 * u).min(w - 2.0 * u);
+        let opt_w = (pw - label_w - 4.0 * u) / 7.0 - gap;
         let ph = ROWS.len() as f32 * (row_h + gap) + 3.0 * u;
         let (px, py) = ((w - pw) / 2.0, 15.0 * u);
         f.quad([px, py, pw, ph], [0.005, 0.008, 0.015, 0.82], 0.08);
@@ -92,7 +92,8 @@ pub fn layout(w: f32, h: f32, v: &View) -> Frame {
             f.text(name, px + label_w / 2.0, y + row_h / 2.0, s, [0.7, 0.75, 0.85, 1.0]);
             for (k, option) in options.iter().enumerate() {
                 let r = [px + label_w + k as f32 * (opt_w + gap), y, opt_w, row_h];
-                f.button(r, option, i != GO && v.sel[i] == k, 0.36 * u, Action::Set(i, k));
+                // shrink the letters on narrow screens so the longest word still fits
+                f.button(r, option, i != GO && v.sel[i] == k, (0.36 * u).min(opt_w / 50.0), Action::Set(i, k));
             }
         }
         return f;

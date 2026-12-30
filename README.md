@@ -20,7 +20,9 @@ Vulkan (wgpu) ang Android at PC app. Ang `data/living-sky-map.html` ay pinagkuku
 
 **Optimize:** tile na malapit muna ang dino-draw; sky pagkatapos ng terrain; atmosphere LUT binabago lang kapag nagbago ang taas; walang reflection pass lampas 700 m; walang wgpu validation sa APK; scene hanggang 1.4 MP lang tapos ina-upscale (`MAX_PIXELS` sa `vulkan/src/lib.rs`); coarse mesh sa reflection; hinati ang tubig sa 1.5 km na tile; hardware occlusion queries (`vulkan/src/occlusion.rs`). Walang backface culling: nagkakabutas ang map kapag naka-on.
 
-**Wala pa:** shadow map, buong dagat (waves, ripples, refraction, caustics, underwater, foam, basang buhangin), mataas na ulap, bituin/buwan, fog, TAA, bloom, ACES tonemap, ulan/kidlat/rainbow/flare, UI panel, live weather fetch, tunog.
+**Nakakabit na rin:** sun shadow map, weather (hanggang ulan, bagyo, fog), araw/buwan/bituin, foam sa baybayin.
+
+**Wala pa:** buong dagat (displaced waves, refraction, caustics, underwater, basang buhangin), TAA, bloom, ACES tonemap, mataas na ulap na gaya ng web, volumetric light, rainbow, live weather, tunog.
 
 **Susunod:** G-buffer + vertex normals + shadow map, tapos scene shader, tapos bloom/tonemap, tapos UI.
 

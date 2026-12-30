@@ -2,6 +2,7 @@
 mod clouds;
 mod occlusion;
 mod overlay;
+mod shadow;
 use base64::Engine;
 use rungo_core::{sim::{self, go_sea, split_water, vertex_normals}, ui, *};
 use std::{collections::{HashMap, HashSet}, io::Read, sync::Arc, time::Instant};
@@ -9,7 +10,7 @@ use wgpu::util::DeviceExt;
 use winit::{application::ApplicationHandler, event::{ElementState, TouchPhase, WindowEvent}, event_loop::{ActiveEventLoop, EventLoop},
     keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
 
-struct Map { w: World, pos: Vec<u16>, idx: Vec<u32>, tiles: Vec<f64>, mn: [f64; 3], mx: [f64; 3], noise: Vec<u8>, glsl: (String, String), ground: Vec<u16>, normals: Vec<i8> }
+struct Map { w: World, pos: Vec<u16>, idx: Vec<u32>, tiles: Vec<f64>, mn: [f64; 3], mx: [f64; 3], noise: Vec<u8>, glsl: (String, String), shore: Vec<u8>, ground: Vec<u16>, normals: Vec<i8> }
 
 fn block<'a>(html: &'a str, id: &str) -> &'a str {
     let at = html.find(&format!("<script id=\"{id}\"")).expect("missing block");
@@ -31,17 +32,18 @@ fn load(html: &str) -> Map {
     let (pos, mut idx) = decode_mesh(&unzip(block(&html, "mesh")), num(&meta["nv"]) as usize, num(&meta["ni"]) as usize);
     let ground: Vec<u16> = unzip(block(&html, "ground")).chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     let heights = heights_from_tiles(&pos, &idx, &tiles, mn, mx);
-    let w = World { heights, shore: build_shore(&ground), wave_t: 40.0, rough: 1.0 };
+    let shore = build_shore(&ground);
+    let w = World { heights, shore: shore.clone(), wave_t: 40.0, rough: 1.0 };
     let normals = vertex_normals(&pos, &idx, &tiles, mn, mx);
     // water is one map-sized mesh; in pieces it can be culled like the land
     let tiles = split_water(&pos, &mut idx, &tiles, mn, mx, 1500.0);
     let noise = base64::engine::general_purpose::STANDARD.decode(block(&html, "noise")).expect("bad noise");
-    Map { w, pos, idx, tiles, mn, mx, noise, glsl: clouds::sources(&html), ground, normals }
+    Map { w, pos, idx, tiles, mn, mx, noise, glsl: clouds::sources(&html), shore, ground, normals }
 }
 
 struct Gpu {
     window: Arc<Window>, surface: wgpu::Surface<'static>, device: wgpu::Device, queue: wgpu::Queue,
-    cfg: wgpu::SurfaceConfiguration, depth: wgpu::TextureView, pipe: wgpu::RenderPipeline, sky: wgpu::RenderPipeline, sky_bind: wgpu::BindGroup, mirror: wgpu::RenderPipeline, mirror_bind: wgpu::BindGroup, cl: clouds::Clouds, overlay: overlay::Overlay, occ: occlusion::Occlusion, scene: wgpu::TextureView, blit: wgpu::RenderPipeline, blit_bind: wgpu::BindGroup, max_pixels: f64, refl: wgpu::TextureView,
+    cfg: wgpu::SurfaceConfiguration, depth: wgpu::TextureView, pipe: wgpu::RenderPipeline, sky: wgpu::RenderPipeline, sky_bind: wgpu::BindGroup, mirror: wgpu::RenderPipeline, mirror_bind: wgpu::BindGroup, cl: clouds::Clouds, sh: shadow::Shadows, overlay: overlay::Overlay, occ: occlusion::Occlusion, scene: wgpu::TextureView, blit: wgpu::RenderPipeline, blit_bind: wgpu::BindGroup, max_pixels: f64, refl: wgpu::TextureView,
     vb: wgpu::Buffer, nb: wgpu::Buffer, ib: wgpu::Buffer, ub: wgpu::Buffer, bind: wgpu::BindGroup,
 }
 
@@ -57,7 +59,7 @@ fn render_cfg(c: &wgpu::SurfaceConfiguration, max_pixels: f64) -> wgpu::SurfaceC
 }
 
 /// Colour target of the scene, plus the bind group that upscales it to the screen.
-fn scene_target(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, blit: &wgpu::RenderPipeline, cl: &clouds::Clouds)
+fn scene_target(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, blit: &wgpu::RenderPipeline, cl: &clouds::Clouds, ub: &wgpu::Buffer)
     -> (wgpu::TextureView, wgpu::BindGroup) {
     let view = d.create_texture(&wgpu::TextureDescriptor {
         label: None, size: wgpu::Extent3d { width: c.width, height: c.height, depth_or_array_layers: 1 },
@@ -65,7 +67,8 @@ fn scene_target(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, blit: &wgpu::R
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
     }).create_view(&Default::default());
     let bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &blit.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) },
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) }] });
     (view, bind)
 }
@@ -74,8 +77,8 @@ fn scene_target(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, blit: &wgpu::R
 fn retarget(g: &mut Gpu) {
     let rc = render_cfg(&g.cfg, g.max_pixels);
     g.depth = depth_view(&g.device, &rc);
-    (g.refl, g.bind) = reflection(&g.device, &rc, &g.pipe, &g.ub, &g.cl);
-    (g.scene, g.blit_bind) = scene_target(&g.device, &rc, &g.blit, &g.cl);
+    (g.refl, g.bind) = reflection(&g.device, &rc, &g.pipe, &g.ub, &g.cl, &g.sh);
+    (g.scene, g.blit_bind) = scene_target(&g.device, &rc, &g.blit, &g.cl, &g.ub);
 }
 
 /// What a finger is doing.
@@ -83,9 +86,9 @@ fn retarget(g: &mut Gpu) {
 enum Finger { Stick([f32; 2], [f32; 2]), Look([f32; 2]), Hold(ui::Action), Done }
 
 /// Sun, sky and terrain light for the TIME and CLOUDS settings.
-fn scene_light(sel: &[usize; 8]) -> (clouds::Sky, [f32; 8]) {
+fn scene_light(sel: &[usize; 8], time: f64) -> (clouds::Sky, [f32; 12]) {
     let rad = std::f64::consts::PI / 180.0;
-    let clouds_now = sim::PRESETS[sel[ui::CLOUDS]].1;
+    let weather = sim::PRESETS[sel[ui::WEATHER]].1;
     let dir = |el: f64, az: f64| [(el * rad).cos() * (az * rad).sin(), (el * rad).sin(), (el * rad).cos() * (az * rad).cos()];
     // DAY is the look the app always had
     let (mut sun, mut sun_e, mut tint, mut exposure) = (dir(35.0, 28.0), 20.0, [1.0; 3], 0.35);
@@ -103,13 +106,24 @@ fn scene_light(sel: &[usize; 8]) -> (clouds::Sky, [f32; 8]) {
             ambient = 0.12 + 0.23 * (el / 35.0).clamp(0.0, 1.0);
         }
     }
-    let sky = clouds::Sky { sun, sun_e, tint, cover: clouds_now.cover, wind: clouds_now.wind };
-    let u = [terrain[0], terrain[1], terrain[2], exposure, lit[0], lit[1], lit[2], ambient].map(|v| v as f32);
+    let sky = clouds::Sky { sun, sun_e, tint, cover: weather.cover, wind: weather.wind };
+    // under a full cover only a little direct sun is left
+    let over = weather.overcast();
+    lit = lit.map(|c| c * (1.0 - 0.85 * over));
+    // lightning: a short double flash every few seconds of a storm
+    let beat = (time / 7.0).fract() * 7.0;
+    if weather.storm > 0.5 && (beat < 0.08 || (0.18..0.24).contains(&beat)) { exposure *= 3.0; ambient += 0.7; }
+    let night = if sel[ui::TIME] > 0 { sim::light((sim::TIMES[sel[ui::TIME] - 1].1, 0.0), (26.0, 0.0), 0.42).night } else { 0.0 };
+    let fog = weather.fog * 0.0032 + weather.rain * 0.0004;
+    let moon = if night > 0.0 { 1.0 } else { 0.0 };
+    let u = [terrain[0], terrain[1], terrain[2], exposure, lit[0], lit[1], lit[2], ambient, fog, weather.rain, night, moon]
+        .map(|v| v as f32);
     (sky, u)
 }
 
 /// Offscreen target for the mirrored terrain, plus the bind group that reads it.
-fn reflection(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, pipe: &wgpu::RenderPipeline, ub: &wgpu::Buffer, cl: &clouds::Clouds)
+fn reflection(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, pipe: &wgpu::RenderPipeline, ub: &wgpu::Buffer, cl: &clouds::Clouds,
+    sh: &shadow::Shadows)
     -> (wgpu::TextureView, wgpu::BindGroup) {
     let view = d.create_texture(&wgpu::TextureDescriptor {
         label: None, size: wgpu::Extent3d { width: c.width, height: c.height, depth_or_array_layers: 1 },
@@ -120,7 +134,12 @@ fn reflection(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, pipe: &wgpu::Ren
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cl.pano) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) }] });
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&sh.maps[0]) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&sh.maps[1]) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&sh.compare) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&sh.shore) },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&sh.lace) }] });
     (view, bind)
 }
 
@@ -147,7 +166,7 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
     let vb = buf(bytemuck::cast_slice(&packed), wgpu::BufferUsages::VERTEX);
     let nb = buf(bytemuck::cast_slice(&map.normals), wgpu::BufferUsages::VERTEX);
     let ib = buf(bytemuck::cast_slice(&map.idx), wgpu::BufferUsages::INDEX);
-    let ub = buf(&[0u8; 192], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+    let ub = buf(&[0u8; 352], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
     let shader = device.create_shader_module(wgpu::include_wgsl!("terrain.wgsl"));
     let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None, layout: None,
@@ -195,8 +214,12 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cl.pano) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) }] });
+    let sh = shadow::Shadows::new(&device, &queue, &map.shore, map.mn, map.mx);
     let mirror_bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &mirror.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }] });
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&sh.maps[0]) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&sh.maps[1]) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&sh.compare) }] });
     let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None, layout: None,
         vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), compilation_options: Default::default(), buffers: &[] },
@@ -210,12 +233,12 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
     let max_pixels = QUALITY[ui::DEFAULTS[ui::QUALITY]];
     let rc = render_cfg(&cfg, max_pixels);
     let depth = depth_view(&device, &rc);
-    let (refl, bind) = reflection(&device, &rc, &pipe, &ub, &cl);
-    let (scene, blit_bind) = scene_target(&device, &rc, &blit, &cl);
+    let (refl, bind) = reflection(&device, &rc, &pipe, &ub, &cl, &sh);
+    let (scene, blit_bind) = scene_target(&device, &rc, &blit, &cl, &ub);
     let bounds: Vec<f32> = map.tiles.chunks(TILE).flat_map(|t| t[3..9].iter().map(|&v| v as f32)).collect();
     let occ = occlusion::Occlusion::new(&device, cfg.format, &ub, &bounds);
     let overlay = overlay::Overlay::new(&device, cfg.format);
-    Gpu { overlay, max_pixels, occ, scene, blit, blit_bind, cl, mirror_bind, mirror, refl, sky, sky_bind, window, surface, device, queue, cfg, depth, pipe, vb, nb, ib, ub, bind }
+    Gpu { sh, overlay, max_pixels, occ, scene, blit, blit_bind, cl, mirror_bind, mirror, refl, sky, sky_bind, window, surface, device, queue, cfg, depth, pipe, vb, nb, ib, ub, bind }
 }
 
 struct App { map: Map, p: Player, gpu: Option<Gpu>, keys: HashSet<KeyCode>, last: Instant, fps: (u32, f64), shown: f32,
@@ -241,7 +264,7 @@ impl App {
                 self.sel[row] = k;
                 self.p.fly_mul = (self.sel[ui::FLY_SPEED] + 1) as f64;
                 if let Some(g) = &mut self.gpu {
-                    if row == ui::TIME || row == ui::CLOUDS { g.cl.reset(); }
+                    if row == ui::TIME || row == ui::WEATHER { g.cl.reset(); }
                     if row == ui::QUALITY { g.max_pixels = QUALITY[k]; retarget(g); }
                 }
             }
@@ -281,12 +304,12 @@ impl App {
                 _ => {}
             }
         }
-        let (sky, light) = scene_light(&self.sel);
+        let (sky, light) = scene_light(&self.sel, self.map.w.wave_t);
         self.map.w.wave_t += dt;
-        self.map.w.rough = sim::PRESETS[self.sel[ui::CLOUDS]].1.rough();
+        self.map.w.rough = sim::PRESETS[self.sel[ui::WEATHER]].1.rough();
         self.p.walk(&self.map.w, inp, dt);
         let vp = view_proj(&self.p, g.cfg.width as f64 / g.cfg.height as f64);
-        let mut u = [0.0f32; 48];
+        let mut u = [0.0f32; 88];
         u[..16].copy_from_slice(&vp);
         for c in 0..3 { u[16 + c] = self.map.mn[c] as f32; u[20 + c] = (self.map.mx[c] - self.map.mn[c]) as f32; }
         let (sy, cy) = self.p.yaw.sin_cos();
@@ -297,7 +320,12 @@ impl App {
             -sy * sp / 1.5, cp / 1.5, -cy * sp / 1.5, 0.0,
             sy * cp, sp, cy * cp, 0.0];
         for (d, s) in u[24..40].iter_mut().zip(cam) { *d = s as f32; }
-        u[40..].copy_from_slice(&light);
+        u[40..52].copy_from_slice(&light);
+        u[52..56].copy_from_slice(&shadow::shore_rect());
+        let sun = [light[0] as f64, light[1] as f64, light[2] as f64];
+        g.sh.plan(&g.queue, sun, [self.p.px, self.p.pz], self.map.mn, self.map.mx);
+        u[56..72].copy_from_slice(&g.sh.matrices[0]);
+        u[72..].copy_from_slice(&g.sh.matrices[1]);
         g.queue.write_buffer(&g.ub, 0, bytemuck::cast_slice(&u));
         // nearest tiles first, so hidden pixels are rejected before shading
         let mut order: Vec<(f64, usize, &[f64])> = self.map.tiles.chunks(TILE).enumerate().map(|(id, t)| {
@@ -311,6 +339,7 @@ impl App {
         let view = frame.texture.create_view(&Default::default());
         let mut enc = g.device.create_command_encoder(&Default::default());
         g.cl.bake(&g.queue, &mut enc, [self.p.px, self.p.h, self.p.pz], self.map.w.wave_t, &sky);
+        g.sh.render(&mut enc, &self.map.tiles, &g.vb, &g.ib);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &g.refl, resolve_target: None,

@@ -274,3 +274,52 @@ mod split_tests {
         assert_eq!((out[TILE], out[TILE + 1], out[TILE + 6]), (3.0, 3.0, 901.0));
     }
 }
+
+/// Orthographic sun camera (column-major): `half` metres each side of `centre`, `range` metres of depth.
+/// Depth grows away from the sun.
+pub fn light_matrix(sun: [f64; 3], centre: [f64; 3], half: f64, range: f64) -> [f32; 16] {
+    let norm = |v: [f64; 3]| { let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); v.map(|x| x / l) };
+    let s = norm(sun);
+    let right = norm(if s[0].abs() + s[2].abs() < 1e-6 { [1.0, 0.0, 0.0] } else { [s[2], 0.0, -s[0]] });
+    let up = [s[1] * right[2] - s[2] * right[1], s[2] * right[0] - s[0] * right[2], s[0] * right[1] - s[1] * right[0]];
+    let rows = [right.map(|v| v / half), up.map(|v| v / half), s.map(|v| -v / (2.0 * range))];
+    let mut m = [0.0f32; 16];
+    for (r, row) in rows.iter().enumerate() {
+        for c in 0..3 { m[c * 4 + r] = row[c] as f32; }
+        let at = row[0] * centre[0] + row[1] * centre[1] + row[2] * centre[2];
+        m[12 + r] = (if r == 2 { 0.5 - at } else { -at }) as f32;
+    }
+    m[15] = 1.0;
+    m
+}
+
+/// Can this box cast into the map? Its projection along the sun must overlap the square.
+pub fn in_light_box(m: &[f32; 16], lo: [f64; 3], hi: [f64; 3]) -> bool {
+    let (mut min, mut max) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for k in 0..8 {
+        let p = [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }];
+        for r in 0..2 {
+            let v = m[r] as f64 * p[0] + m[4 + r] as f64 * p[1] + m[8 + r] as f64 * p[2] + m[12 + r] as f64;
+            min[r] = min[r].min(v);
+            max[r] = max[r].max(v);
+        }
+    }
+    (0..2).all(|r| max[r] >= -1.0 && min[r] <= 1.0)
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+    #[test]
+    fn sun_camera() {
+        let m = light_matrix([0.0, 1.0, 1.0], [100.0, 0.0, 200.0], 50.0, 1000.0);
+        let at = |p: [f64; 3]| -> [f32; 3] { std::array::from_fn(|r| m[r] * p[0] as f32 + m[4 + r] * p[1] as f32 + m[8 + r] * p[2] as f32 + m[12 + r]) };
+        let c = at([100.0, 0.0, 200.0]);
+        assert!(c[0].abs() < 1e-4 && c[1].abs() < 1e-4 && (c[2] - 0.5).abs() < 1e-4);
+        // a point toward the sun lands on the same texel, nearer
+        let up = at([100.0, 30.0, 230.0]);
+        assert!(up[0].abs() < 1e-4 && up[1].abs() < 1e-4 && up[2] < 0.5);
+        assert!(in_light_box(&m, [90.0, 0.0, 190.0], [110.0, 5.0, 210.0]));
+        assert!(!in_light_box(&m, [500.0, 0.0, 190.0], [600.0, 5.0, 210.0]));
+    }
+}
