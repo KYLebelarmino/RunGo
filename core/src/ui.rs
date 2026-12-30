@@ -1,14 +1,15 @@
 //! On-screen controls, FPS meter and settings panel: layout and hit testing only.
 //! Everything is a list of quads, so the renderer needs a single tiny pipeline.
 
-pub const ROWS: [(&str, &[&str]); 8] = [
+pub const ROWS: [(&str, &[&str]); N] = [
     ("TIME", &["DAY", "SUNRISE", "NOON", "GOLDEN", "SUNSET", "NIGHT"]),
-    ("WEATHER", &["CLEAR", "FAIR", "CLOUDY", "OVERCAST", "RAIN", "STORM", "FOG"]),
+    ("WEATHER", &["CLEAR", "FAIR", "CLOUDY", "OVERCAST", "RAIN", "STORM", "FOG", "RAINBOW", "LIVE"]),
     ("QUALITY", &["FAST", "BALANCED", "SHARP"]),
     ("REFLECTION", &["ON", "OFF"]),
     ("FLY SPEED", &["X1", "X2", "X3", "X4"]),
     ("LOOK", &["SLOW", "NORMAL", "FAST"]),
     ("FPS METER", &["ON", "OFF"]),
+    ("SOUND", &["ON", "OFF"]),
     ("GO TO", &["SHORE", "SEA", "START"]),
 ];
 pub const TIME: usize = 0;
@@ -18,9 +19,14 @@ pub const REFLECTION: usize = 3;
 pub const FLY_SPEED: usize = 4;
 pub const LOOK: usize = 5;
 pub const FPS: usize = 6;
-pub const GO: usize = 7;
+pub const SOUND: usize = 7;
+pub const GO: usize = 8;
+/// Number of settings rows.
+pub const N: usize = 9;
+/// Index of the LIVE weather option (the ones before it are `sim::PRESETS`).
+pub const LIVE: usize = 8;
 /// Selected option per row at start (GO is an action and keeps no selection).
-pub const DEFAULTS: [usize; 8] = [0, 1, 1, 0, 0, 1, 0, 0];
+pub const DEFAULTS: [usize; N] = [0, 1, 1, 0, 0, 1, 0, 0, 0];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action { Jump, Down, Run, Fly, Menu, Set(usize, usize), Panel }
@@ -28,7 +34,8 @@ pub enum Action { Jump, Down, Run, Fly, Menu, Set(usize, usize), Panel }
 #[derive(Clone, Copy)]
 pub struct Quad { pub rect: [f32; 4], pub color: [f32; 4], pub round: f32 }
 
-pub struct View { pub open: bool, pub sel: [usize; 8], pub fps: f32, pub running: bool, pub flying: bool, pub swimming: bool,
+pub struct View { pub open: bool, pub sel: [usize; N], /// short status line (live weather)
+    pub note: String, pub fps: f32, pub running: bool, pub flying: bool, pub swimming: bool,
     /// joystick touch: (start, current)
     pub stick: Option<([f32; 2], [f32; 2])> }
 
@@ -78,13 +85,16 @@ pub fn layout(w: f32, h: f32, v: &View) -> Frame {
         f.quad(r, [0.005, 0.008, 0.015, 0.6], 0.3);
         f.text(&format!("{:.0} FPS", v.fps), r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 0.65 * u, [1.0; 4]);
     }
+    if !v.note.is_empty() {
+        f.text(&v.note, w / 2.0, 7.0 * u, 0.5 * u, [1.0, 1.0, 1.0, 0.9]);
+    }
     f.button([w - margin - 30.0 * u, 3.0 * u, 30.0 * u, 10.0 * u], if v.open { "CLOSE" } else { "SETTINGS" }, v.open, s, Action::Menu);
     if v.open {
-        let (row_h, gap, label_w, opt_w) = (9.0 * u, 1.2 * u, 36.0 * u, 18.5 * u);
-        let pw = (label_w + 7.0 * (opt_w + gap) + 4.0 * u).min(w - 2.0 * u);
-        let opt_w = (pw - label_w - 4.0 * u) / 7.0 - gap;
+        let (row_h, gap, label_w, opt_w) = (8.2 * u, 1.0 * u, 36.0 * u, 18.5 * u);
+        let pw = (label_w + 9.0 * (opt_w + gap) + 4.0 * u).min(w - 2.0 * u);
+        let opt_w = (pw - label_w - 4.0 * u) / 9.0 - gap;
         let ph = ROWS.len() as f32 * (row_h + gap) + 3.0 * u;
-        let (px, py) = ((w - pw) / 2.0, 15.0 * u);
+        let (px, py) = ((w - pw) / 2.0, 14.0 * u);
         f.quad([px, py, pw, ph], [0.005, 0.008, 0.015, 0.82], 0.08);
         f.zones.push(([px, py, pw, ph], Action::Panel));
         for (i, &(name, options)) in ROWS.iter().enumerate() {
@@ -147,7 +157,7 @@ fn glyph(c: char) -> [u8; 7] {
 mod tests {
     use super::*;
     fn view(open: bool) -> View {
-        View { open, sel: DEFAULTS, fps: 60.0, running: false, flying: true, swimming: false, stick: None }
+        View { open, sel: DEFAULTS, note: "MANILA 31C CLOUDY".into(), fps: 60.0, running: false, flying: true, swimming: false, stick: None }
     }
     #[test]
     fn every_control_can_be_hit_on_screen() {

@@ -371,3 +371,4 @@ mod web;
 
 pub mod sim;
 pub mod ui;
+pub mod audio;

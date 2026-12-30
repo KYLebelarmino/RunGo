@@ -1,5 +1,8 @@
 //! RunGo stage 1: terrain on Vulkan (wgpu). Keys: WASD, Space, Q/E, Shift, F = fly, arrows = look.
 mod clouds;
+mod live;
+mod sound;
+mod water;
 mod occlusion;
 mod overlay;
 mod shadow;
@@ -43,9 +46,12 @@ fn load(html: &str) -> Map {
 
 struct Gpu {
     window: Arc<Window>, surface: wgpu::Surface<'static>, device: wgpu::Device, queue: wgpu::Queue,
-    cfg: wgpu::SurfaceConfiguration, depth: wgpu::TextureView, pipe: wgpu::RenderPipeline, sky: wgpu::RenderPipeline, sky_bind: wgpu::BindGroup, mirror: wgpu::RenderPipeline, mirror_bind: wgpu::BindGroup, cl: clouds::Clouds, sh: shadow::Shadows, overlay: overlay::Overlay, occ: occlusion::Occlusion, scene: wgpu::TextureView, blit: wgpu::RenderPipeline, blit_bind: wgpu::BindGroup, max_pixels: f64, refl: wgpu::TextureView,
+    cfg: wgpu::SurfaceConfiguration, depth: wgpu::TextureView, pipe: wgpu::RenderPipeline, wet: water::Water, post: water::Post, sky: wgpu::RenderPipeline, sky_bind: wgpu::BindGroup, mirror: wgpu::RenderPipeline, mirror_bind: wgpu::BindGroup, cl: clouds::Clouds, sh: shadow::Shadows, overlay: overlay::Overlay, occ: occlusion::Occlusion, max_pixels: f64, refl: wgpu::TextureView,
     vb: wgpu::Buffer, nb: wgpu::Buffer, ib: wgpu::Buffer, ub: wgpu::Buffer, bind: wgpu::BindGroup,
 }
+
+/// The scene is rendered in linear HDR and tone mapped at the end.
+pub(crate) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Pixel limits of the 3D scene for the FAST, BALANCED and SHARP settings; it is upscaled to the screen.
 const QUALITY: [f64; 3] = [1.0e6, 1.4e6, 1.0e9];
@@ -58,27 +64,13 @@ fn render_cfg(c: &wgpu::SurfaceConfiguration, max_pixels: f64) -> wgpu::SurfaceC
     r
 }
 
-/// Colour target of the scene, plus the bind group that upscales it to the screen.
-fn scene_target(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, blit: &wgpu::RenderPipeline, cl: &clouds::Clouds, ub: &wgpu::Buffer)
-    -> (wgpu::TextureView, wgpu::BindGroup) {
-    let view = d.create_texture(&wgpu::TextureDescriptor {
-        label: None, size: wgpu::Extent3d { width: c.width, height: c.height, depth_or_array_layers: 1 },
-        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: c.format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-    }).create_view(&Default::default());
-    let bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &blit.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) }] });
-    (view, bind)
-}
-
 /// (Re)create everything whose size follows the render resolution.
 fn retarget(g: &mut Gpu) {
     let rc = render_cfg(&g.cfg, g.max_pixels);
     g.depth = depth_view(&g.device, &rc);
     (g.refl, g.bind) = reflection(&g.device, &rc, &g.pipe, &g.ub, &g.cl, &g.sh);
-    (g.scene, g.blit_bind) = scene_target(&g.device, &rc, &g.blit, &g.cl, &g.ub);
+    g.wet.bind = water::bind(&g.device, &g.wet.grid, &g.wet.flat, &g.refl, &g.ub, &g.cl, &g.sh);
+    g.post.resize(&g.device, &rc, &g.cl, &g.ub);
 }
 
 /// What a finger is doing.
@@ -88,7 +80,6 @@ enum Finger { Stick([f32; 2], [f32; 2]), Look([f32; 2]), Hold(ui::Action), Done 
 /// Sun, sky and terrain light for the TIME and CLOUDS settings.
 fn scene_light(sel: &[usize; 8], time: f64) -> (clouds::Sky, [f32; 12]) {
     let rad = std::f64::consts::PI / 180.0;
-    let weather = sim::PRESETS[sel[ui::WEATHER]].1;
     let dir = |el: f64, az: f64| [(el * rad).cos() * (az * rad).sin(), (el * rad).sin(), (el * rad).cos() * (az * rad).cos()];
     // DAY is the look the app always had
     let (mut sun, mut sun_e, mut tint, mut exposure) = (dir(35.0, 28.0), 20.0, [1.0; 3], 0.35);
@@ -121,24 +112,22 @@ fn scene_light(sel: &[usize; 8], time: f64) -> (clouds::Sky, [f32; 12]) {
     (sky, u)
 }
 
-/// Offscreen target for the mirrored terrain, plus the bind group that reads it.
+/// Offscreen target for the mirrored terrain, plus the land pipeline's bind group.
 fn reflection(d: &wgpu::Device, c: &wgpu::SurfaceConfiguration, pipe: &wgpu::RenderPipeline, ub: &wgpu::Buffer, cl: &clouds::Clouds,
     sh: &shadow::Shadows)
     -> (wgpu::TextureView, wgpu::BindGroup) {
     let view = d.create_texture(&wgpu::TextureDescriptor {
         label: None, size: wgpu::Extent3d { width: c.width, height: c.height, depth_or_array_layers: 1 },
-        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: c.format,
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: HDR,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
     }).create_view(&Default::default());
     let bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0),
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cl.pano) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&cl.sampler) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&sh.maps[0]) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&sh.maps[1]) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&sh.compare) },
-            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&sh.shore) },
             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&sh.lace) }] });
     (view, bind)
 }
@@ -166,7 +155,7 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
     let vb = buf(bytemuck::cast_slice(&packed), wgpu::BufferUsages::VERTEX);
     let nb = buf(bytemuck::cast_slice(&map.normals), wgpu::BufferUsages::VERTEX);
     let ib = buf(bytemuck::cast_slice(&map.idx), wgpu::BufferUsages::INDEX);
-    let ub = buf(&[0u8; 352], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+    let ub = buf(&[0u8; 384], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
     let shader = device.create_shader_module(wgpu::include_wgsl!("terrain.wgsl"));
     let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None, layout: None,
@@ -180,7 +169,7 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
             depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
-            targets: &[Some(cfg.format.into())] }),
+            targets: &[Some(HDR.into())] }),
         multiview: None, cache: None,
     });
     let mirror = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -195,7 +184,7 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
             depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(), bias: Default::default() }),
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("mirror_fs"), compilation_options: Default::default(),
-            targets: &[Some(cfg.format.into())] }),
+            targets: &[Some(HDR.into())] }),
         multiview: None, cache: None,
     });
     let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -206,7 +195,7 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
             depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("sky_fs"), compilation_options: Default::default(),
-            targets: &[Some(cfg.format.into())] }),
+            targets: &[Some(HDR.into())] }),
         multiview: None, cache: None,
     });
     let cl = clouds::Clouds::new(&device, &queue, &map.noise, &map.glsl);
@@ -220,29 +209,21 @@ async fn init(window: Arc<Window>, map: &Map) -> Gpu {
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&sh.maps[0]) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&sh.maps[1]) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&sh.compare) }] });
-    let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: None, layout: None,
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("sky_vs"), compilation_options: Default::default(), buffers: &[] },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("blit_fs"), compilation_options: Default::default(),
-            targets: &[Some(cfg.format.into())] }),
-        multiview: None, cache: None,
-    });
     let max_pixels = QUALITY[ui::DEFAULTS[ui::QUALITY]];
     let rc = render_cfg(&cfg, max_pixels);
     let depth = depth_view(&device, &rc);
     let (refl, bind) = reflection(&device, &rc, &pipe, &ub, &cl, &sh);
-    let (scene, blit_bind) = scene_target(&device, &rc, &blit, &cl, &ub);
+    let wet = water::Water::new(&device, &shader, &refl, &ub, &cl, &sh);
+    let post = water::Post::new(&device, &shader, cfg.format, &rc, &cl, &ub);
     let bounds: Vec<f32> = map.tiles.chunks(TILE).flat_map(|t| t[3..9].iter().map(|&v| v as f32)).collect();
-    let occ = occlusion::Occlusion::new(&device, cfg.format, &ub, &bounds);
+    let occ = occlusion::Occlusion::new(&device, HDR, &ub, &bounds);
     let overlay = overlay::Overlay::new(&device, cfg.format);
-    Gpu { sh, overlay, max_pixels, occ, scene, blit, blit_bind, cl, mirror_bind, mirror, refl, sky, sky_bind, window, surface, device, queue, cfg, depth, pipe, vb, nb, ib, ub, bind }
+    Gpu { sh, overlay, max_pixels, occ, wet, post, cl, mirror_bind, mirror, refl, sky, sky_bind, window, surface, device, queue, cfg, depth, pipe, vb, nb, ib, ub, bind }
 }
 
 struct App { map: Map, p: Player, gpu: Option<Gpu>, keys: HashSet<KeyCode>, last: Instant, fps: (u32, f64), shown: f32,
-    touch: HashMap<u64, Finger>, sel: [usize; 8], open: bool, running: bool, ui: ui::Frame }
+    touch: HashMap<u64, Finger>, sel: [usize; ui::N], open: bool, running: bool, ui: ui::Frame,
+    weather: sim::Weather, live: live::Live, sound: Option<sound::Sound>, beat: f64 }
 
 impl App {
     /// A button or a settings option was tapped.
@@ -263,6 +244,8 @@ impl App {
             ui::Action::Set(row, k) => {
                 self.sel[row] = k;
                 self.p.fly_mul = (self.sel[ui::FLY_SPEED] + 1) as f64;
+                if row == ui::WEATHER && k == ui::LIVE { self.live.fetch(); }
+                if row == ui::SOUND { self.sound = if k == 0 { sound::Sound::start() } else { None }; }
                 if let Some(g) = &mut self.gpu {
                     if row == ui::TIME || row == ui::WEATHER { g.cl.reset(); }
                     if row == ui::QUALITY { g.max_pixels = QUALITY[k]; retarget(g); }
@@ -304,12 +287,17 @@ impl App {
                 _ => {}
             }
         }
-        let (sky, light) = scene_light(&self.sel, self.map.w.wave_t);
+        let target = match self.sel[ui::WEATHER] {
+            ui::LIVE => self.live.weather().unwrap_or(sim::PRESETS[1].1),
+            k => sim::PRESETS[k].1,
+        };
+        self.weather.ease(&target, (dt * 1.6).min(1.0));
+        let (sky, light) = scene_light(&self.sel, &self.weather, self.map.w.wave_t);
         self.map.w.wave_t += dt;
-        self.map.w.rough = sim::PRESETS[self.sel[ui::WEATHER]].1.rough();
+        self.map.w.rough = self.weather.rough();
         self.p.walk(&self.map.w, inp, dt);
         let vp = view_proj(&self.p, g.cfg.width as f64 / g.cfg.height as f64);
-        let mut u = [0.0f32; 88];
+        let mut u = [0.0f32; 96];
         u[..16].copy_from_slice(&vp);
         for c in 0..3 { u[16 + c] = self.map.mn[c] as f32; u[20 + c] = (self.map.mx[c] - self.map.mn[c]) as f32; }
         let (sy, cy) = self.p.yaw.sin_cos();
@@ -325,7 +313,23 @@ impl App {
         let sun = [light[0] as f64, light[1] as f64, light[2] as f64];
         g.sh.plan(&g.queue, sun, [self.p.px, self.p.pz], self.map.mn, self.map.mx);
         u[56..72].copy_from_slice(&g.sh.matrices[0]);
-        u[72..].copy_from_slice(&g.sh.matrices[1]);
+        u[72..88].copy_from_slice(&g.sh.matrices[1]);
+        let under = self.p.h < self.map.w.water_y(self.p.px, self.p.pz, 7) && self.map.w.floor_y(self.p.px, self.p.pz) < self.p.h;
+        // the displaced water grid follows the camera while it is low
+        let near_water = if self.p.h < 250.0 { water::RADIUS } else { 0.0 };
+        let (gx, gz) = ((self.p.px / 2.0).round() * 2.0, (self.p.pz / 2.0).round() * 2.0);
+        let moonlit = light[11] as f64;
+        let bow = (sun[1] / 0.1).clamp(0.0, 1.0) * (1.0 - self.weather.overcast()) * self.weather.wet.max((self.weather.rain * 3.0).min(1.0))
+            * (1.0 - moonlit);
+        for (d, v) in u[88..].iter_mut().zip([under as u8 as f64, self.map.w.rough, gx, gz, near_water, if under { 0.0 } else { bow },
+            self.weather.wind, 0.0]) { *d = v as f32; }
+        if let Some(s) = &self.sound {
+            let surf = (1.0 - self.map.w.shore_dist(self.p.px, self.p.pz) / 120.0).max(0.0) * (1.0 - (self.p.h - SEA) / 60.0).clamp(0.0, 1.0);
+            s.set(self.weather.rain as f32, (self.weather.wind / 6.0 + (self.p.h / 900.0).min(0.6)) as f32, surf as f32, under);
+            // thunder follows each lightning flash
+            let beat = (self.map.w.wave_t / 7.0).floor();
+            if self.weather.storm > 0.5 && beat != self.beat { self.beat = beat; s.thunder(); }
+        }
         g.queue.write_buffer(&g.ub, 0, bytemuck::cast_slice(&u));
         // nearest tiles first, so hidden pixels are rejected before shading
         let mut order: Vec<(f64, usize, &[f64])> = self.map.tiles.chunks(TILE).enumerate().map(|(id, t)| {
@@ -354,7 +358,7 @@ impl App {
             pass.set_vertex_buffer(1, g.nb.slice(..));
             pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
             // no land reflection from high up (same cut-off as the web version); the pass still clears
-            if self.p.h < 700.0 && self.sel[ui::REFLECTION] == 0 {
+            if !under && self.p.h < 700.0 && self.sel[ui::REFLECTION] == 0 {
                 for &(_, _, t) in &order {
                     let (first, count, water) = tile_draw(t, &self.p);
                     if water || !visible(t, &vp, true) { continue; }
@@ -368,7 +372,7 @@ impl App {
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 occlusion_query_set: Some(&g.occ.set),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &g.scene, resolve_target: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &g.post.scene, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.35, g: 0.55, b: 0.8, a: 1.0 }), store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &g.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
@@ -380,6 +384,7 @@ impl App {
             pass.set_vertex_buffer(1, g.nb.slice(..));
             pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
             let ask = g.occ.idle();
+            let mut water_tiles = Vec::new();
             for &(near, id, t) in &order {
                 if !visible(t, &vp, false) { continue; }
                 // close tiles are always drawn (the camera can be inside their box)
@@ -387,28 +392,32 @@ impl App {
                 if ask && !close { queried.push(id); }
                 if !close && g.occ.hidden(id) { continue; }
                 let (first, count, water) = tile_draw(t, &self.p);
-                let i = water as u32;
-                pass.draw_indexed(first..first + count, 0, i..i + 1);
+                if water { water_tiles.push((first, count)); } else { pass.draw_indexed(first..first + count, 0, 0..1); }
             }
+            // water after land, with its own pipeline so that its `discard` does not cost the land early depth tests
+            pass.set_pipeline(&g.wet.flat);
+            pass.set_bind_group(0, &g.wet.bind[1], &[]);
+            for (first, count) in water_tiles { pass.draw_indexed(first..first + count, 0, 1..2); }
+            if near_water > 0.0 { g.wet.draw_grid(&mut pass); }
             g.occ.query(&mut pass, &queried);
             pass.set_pipeline(&g.sky);
             pass.set_bind_group(0, &g.sky_bind, &[]);
             pass.draw(0..3, 0..1);
         }
         g.occ.resolve(&mut enc, queried);
-        self.ui = ui::layout(g.cfg.width as f32, g.cfg.height as f32, &ui::View { open: self.open, sel: self.sel, fps: self.shown,
+        let note = if self.sel[ui::WEATHER] == ui::LIVE { self.live.note() } else { String::new() };
+        self.ui = ui::layout(g.cfg.width as f32, g.cfg.height as f32, &ui::View { open: self.open, sel: self.sel, note, fps: self.shown,
             running: self.running, flying: self.p.flying, swimming: self.p.swimming, stick });
         g.overlay.upload(&g.queue, (g.cfg.width, g.cfg.height), &self.ui.quads);
+        g.post.bloom(&mut enc);
         {
-            // upscale to the screen, then the controls at full resolution
+            // tone map and upscale to the screen, then the controls at full resolution
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
                 ..Default::default()
             });
-            pass.set_pipeline(&g.blit);
-            pass.set_bind_group(0, &g.blit_bind, &[]);
-            pass.draw(0..3, 0..1);
+            g.post.finish(&mut pass);
             g.overlay.draw(&mut pass);
         }
         g.queue.submit([enc.finish()]);
@@ -423,10 +432,12 @@ impl ApplicationHandler for App {
         let w = Arc::new(el.create_window(Window::default_attributes().with_title("RunGo Vulkan")).unwrap());
         self.gpu = Some(pollster::block_on(init(w.clone(), &self.map)));
         self.last = Instant::now();
+        if self.sel[ui::SOUND] == 0 { self.sound = sound::Sound::start(); }
         w.request_redraw();
     }
     fn suspended(&mut self, _: &ActiveEventLoop) {
         self.gpu = None; // Android destroys the surface in the background
+        self.sound = None;
         self.touch.clear();
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
@@ -488,7 +499,8 @@ impl ApplicationHandler for App {
 
 fn run(event_loop: EventLoop<()>, html: &str) {
     let mut app = App { map: load(html), p: spawn(), gpu: None, keys: HashSet::new(), last: Instant::now(),
-        fps: (0, 0.0), shown: 0.0, touch: HashMap::new(), sel: ui::DEFAULTS, open: false, running: false, ui: Default::default() };
+        fps: (0, 0.0), shown: 0.0, touch: HashMap::new(), sel: ui::DEFAULTS, open: false, running: false, ui: Default::default(),
+        weather: sim::PRESETS[ui::DEFAULTS[ui::WEATHER]].1, live: Default::default(), sound: None, beat: 0.0 };
     event_loop.run_app(&mut app).unwrap();
 }
 

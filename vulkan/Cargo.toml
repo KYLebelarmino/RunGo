@@ -31,3 +31,6 @@ theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
 [package.metadata.android.application.activity]
 orientation = "sensorLandscape"
 config_changes = "orientation|screenSize|keyboardHidden"
+# for the live weather request
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
